@@ -46,6 +46,44 @@ if (Test-Path -LiteralPath $compiler) {
         Remove-Item -LiteralPath $fake -Force -ErrorAction SilentlyContinue
         Remove-Item -LiteralPath $stub -Force -ErrorAction SilentlyContinue
     }
+
+    # 2b. PIME v2 偵測與相容路徑：存在 backends.json 或 2.x version.txt 時走 v2 路徑。
+    $v2Dir = Join-Path $env:TEMP ("pime-v2-smoke-" + [Guid]::NewGuid().ToString("N"))
+    New-Item -ItemType Directory -Path $v2Dir -Force | Out-Null
+    $v2Fake = Join-Path $v2Dir "PIMELauncher.exe"
+    $v2Stub = Join-Path $v2Dir "restart_pime_v2_stub.cs"
+    'public class Stub { public static int Main(string[] a) { return 1; } }' |
+        Set-Content -LiteralPath $v2Stub -Encoding UTF8
+    try {
+        & $compiler /nologo /target:exe /out:"$v2Fake" "$v2Stub" | Out-Null
+        Assert-True (-not (Test-PimeV2Launcher -LauncherPath $v2Fake)) `
+            "沒有 backends.json 或 version.txt 時不該判為 v2"
+
+        [IO.File]::WriteAllText((Join-Path $v2Dir "version.txt"), "2.0.0-beta6", (New-Object Text.UTF8Encoding($false)))
+        Assert-True (Test-PimeV2Launcher -LauncherPath $v2Fake) `
+            "version.txt 為 2.0.0-beta6 時應判為 v2"
+
+        Remove-Item -LiteralPath (Join-Path $v2Dir "version.txt") -Force
+        [IO.File]::WriteAllText((Join-Path $v2Dir "backends.json"), "[]", (New-Object Text.UTF8Encoding($false)))
+        Assert-True (Test-PimeV2Launcher -LauncherPath $v2Fake) `
+            "存在 backends.json 時應判為 v2"
+
+        $v2Stopped = @{ Count = 0 }
+        $v2Result = Restart-Pime -LauncherPath $v2Fake -WhileStopped { $v2Stopped.Count++ }.GetNewClosure()
+        Assert-True ($v2Stopped.Count -eq 1) "v2 停下後 -WhileStopped 要執行一次，實際 $($v2Stopped.Count) 次"
+        Assert-True (-not $v2Result.Success) "v2 啟動後立刻結束的啟動器被回報成功了：$($v2Result.Message)"
+        Assert-True ($v2Result.Message -match "重新開機") "v2 失敗訊息應告訴使用者怎麼復原，實際是：$($v2Result.Message)"
+
+        $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+        $principal = [Security.Principal.WindowsPrincipal]::new($identity)
+        if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+            Assert-True ($v2Result.Message -match "結束碼 1") `
+                "非提權下 v2 啟動器以結束碼 1 退出時應顯示結束碼，實際是：$($v2Result.Message)"
+        }
+    }
+    finally {
+        Remove-Item -LiteralPath $v2Dir -Recurse -Force -ErrorAction SilentlyContinue
+    }
 }
 else {
     Write-Output "略過假啟動器測試：找不到 csc.exe"
